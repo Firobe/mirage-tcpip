@@ -50,6 +50,7 @@ module BoundedMap (K : Map.OrderedType) : sig
   val empty: int -> 'a t
   val push: K.t -> 'a -> 'a t -> 'a t
   val pop: K.t -> 'a t -> 'a list * 'a t
+  val cardinal : _ t -> int
 end = struct
   module M = Map.Make (K)
   type 'a t = 'a list M.t * int
@@ -66,6 +67,7 @@ end = struct
   let pop k (m, n) =
     let l = try M.find k m with Not_found -> [] in
     l, (M.remove k m, n)
+  let cardinal (t, _) = M.cardinal t
 end
 
 module PacketQueue = BoundedMap (Ipaddr)
@@ -480,10 +482,22 @@ module NeighborCache = struct
     { state : state;
       is_router : bool }
 
-  module IpMap = Map.Make (Ipaddr)
+  module Info = struct
+    type t = info
+    let weight (_ : t) = 1
+  end
+
+  module IpMap = Lru.F.Make (Ipaddr)(Info)
+
+  let ipmap_add ip info t acts =
+    let t = IpMap.add ip info t in
+    if IpMap.weight t > IpMap.capacity t then
+      let ((ip, _), t) = IpMap.pop_lru t |> Option.get in
+      t, CancelQueued ip :: acts
+    else t, acts
 
   type t =
-    info IpMap.t
+    IpMap.t
 
   let empty =
     IpMap.empty
@@ -494,7 +508,7 @@ module NeighborCache = struct
       if tn < Defaults.max_multicast_solicit then begin
         Log.debug (fun f -> f "NUD: %a --> INCOMPLETE [Timeout]" Ipaddr.pp ip);
         let dst = Ipaddr.Prefix.network_address solicited_node_prefix ip in
-        IpMap.add ip {nb with state = INCOMPLETE ((Int64.add now retrans_timer), tn+1)} nc,
+        ipmap_add ip {nb with state = INCOMPLETE ((Int64.add now retrans_timer), tn+1)} nc
         [SendNS (`Specified, dst, ip)]
       end else begin
         Log.debug (fun f -> f "NUD: %a --> UNREACHABLE [Discarding]" Ipaddr.pp ip);
@@ -503,15 +517,15 @@ module NeighborCache = struct
       end
     | REACHABLE (t, mac) when t <= now ->
       Log.debug (fun f -> f "NUD: %a --> STALE" Ipaddr.pp ip);
-      IpMap.add ip {nb with state = STALE mac} nc, []
+      ipmap_add ip {nb with state = STALE mac} nc []
     | DELAY (t, dmac) when t <= now ->
       Log.debug (fun f -> f "NUD: %a --> PROBE" Ipaddr.pp ip);
-      IpMap.add ip {nb with state = PROBE ((Int64.add now retrans_timer), 0, dmac)} nc,
+      ipmap_add ip {nb with state = PROBE ((Int64.add now retrans_timer), 0, dmac)} nc
       [SendNS (`Specified, ip, ip)]
     | PROBE (t, tn, dmac) when t <= now ->
       if tn < Defaults.max_unicast_solicit then begin
         Log.debug (fun f -> f "NUD: %a --> PROBE [Timeout]" Ipaddr.pp ip);
-        IpMap.add ip {nb with state = PROBE ((Int64.add now retrans_timer), tn+1, dmac)} nc,
+        ipmap_add ip {nb with state = PROBE ((Int64.add now retrans_timer), tn+1, dmac)} nc
         [SendNS (`Specified, ip, ip)]
       end else begin
         Log.debug (fun f -> f "NUD: %a --> UNREACHABLE [Discarding]" Ipaddr.pp ip);
@@ -524,13 +538,13 @@ module NeighborCache = struct
     IpMap.fold
       (fun ip nb (nc, acts) ->
         let nc, acts' = tick_one ~now ~retrans_timer ip nb nc in
-        nc, acts' @ acts) nc (nc, [])
+        nc, acts' @ acts) (nc, []) nc
 
   let handle_ns nc ~src new_mac =
     let nb =
-      if IpMap.mem src nc then
-        IpMap.find src nc
-      else
+      match IpMap.find src nc with
+      | Some info -> info
+      | None ->
         {state = STALE new_mac; is_router = false}
     in
     let nb, acts =
@@ -542,25 +556,24 @@ module NeighborCache = struct
         let nb = if mac <> new_mac then {nb with state = STALE new_mac} else nb in
         nb, []
     in
-    IpMap.add src nb nc, acts
+    ipmap_add src nb nc acts
 
   let handle_ra nc ~src new_mac =
     Log.debug (fun f -> f "ND6: Processing SLLA option in RA");
     let nb =
-      try
-        let nb = IpMap.find src nc in
+      match IpMap.find src nc with
+      | Some nb ->
         {nb with is_router = true}
-      with
-      | Not_found ->
+      | None ->
         {state = STALE new_mac; is_router = true}
     in
     match nb.state with
     | INCOMPLETE _ ->
       let nb = {nb with state = STALE new_mac} in
-      IpMap.add src nb nc, [SendQueued (src, new_mac)]
+      ipmap_add src nb nc [SendQueued (src, new_mac)]
     | REACHABLE (_, mac) | STALE mac | DELAY (_, mac) | PROBE (_, _, mac) ->
       let nb = if mac <> new_mac then {nb with state = STALE new_mac} else nb in
-      IpMap.add src nb nc, []
+      ipmap_add src nb nc []
 
   let handle_na nc ~now ~reachable_time ~rtr ~sol ~ovr ~tgt ~lladdr =
     let new_mac = lladdr in
@@ -570,85 +583,70 @@ module NeighborCache = struct
       | INCOMPLETE _, Some new_mac, false, _ ->
         Log.debug (fun f -> f "NUD: %a --> STALE" Ipaddr.pp tgt);
         let nb = {nb with state = STALE new_mac} in
-        IpMap.add tgt nb nc, [SendQueued (tgt, new_mac)]
+        ipmap_add tgt nb nc [SendQueued (tgt, new_mac)]
       | INCOMPLETE _, Some new_mac, true, _ ->
         Log.debug (fun f -> f "NUD: %a --> REACHABLE" Ipaddr.pp tgt);
         let nb = {nb with state = REACHABLE ((Int64.add now reachable_time), new_mac)} in
-        IpMap.add tgt nb nc, [SendQueued (tgt, new_mac)]
+        ipmap_add tgt nb nc [SendQueued (tgt, new_mac)]
       | INCOMPLETE _, None, _, _ ->
-        let nc =
           if nb.is_router != rtr then
-            IpMap.add tgt {nb with is_router = rtr} nc
-          else
-            nc
-        in
-        nc, []
+              ipmap_add tgt {nb with is_router = rtr} nc []
+          else nc, []
       | PROBE (_, _, mac), Some new_mac, true, false when mac = new_mac ->
         Log.debug (fun f -> f "NUD: %a --> REACHABLE" Ipaddr.pp tgt);
         let nb = {nb with state = REACHABLE ((Int64.add now reachable_time), new_mac)} in
-        IpMap.add tgt nb nc, []
+        ipmap_add tgt nb nc []
       | PROBE (_, _, mac), None, true, false ->
         Log.debug (fun f -> f "NUD: %a --> REACHABLE" Ipaddr.pp tgt);
         let nb = {nb with state = REACHABLE ((Int64.add now reachable_time), mac)} in
-        IpMap.add tgt nb nc, []
+        ipmap_add tgt nb nc []
       | (REACHABLE _ | STALE _ | DELAY _ | PROBE _), None, _, _ ->
-        let nc =
           if nb.is_router != rtr then
-            IpMap.add tgt {nb with is_router = rtr} nc
-          else
-            nc
-        in
-        nc, []
+              ipmap_add tgt {nb with is_router = rtr} nc []
+          else nc, []
       | REACHABLE (_, mac), Some new_mac, true, false when mac <> new_mac ->
         Log.debug (fun f -> f "NUD: %a --> STALE" Ipaddr.pp tgt);
         let nb = {nb with state = STALE mac} in (* TODO check mac or new_mac *)
-        IpMap.add tgt nb nc, []
+        ipmap_add tgt nb nc []
       | (REACHABLE _ | STALE _ | DELAY _ | PROBE _), Some new_mac, true, true ->
         Log.debug (fun f -> f "NUD: %a --> REACHABLE" Ipaddr.pp tgt);
         let nb = {nb with state = REACHABLE ((Int64.add now reachable_time), new_mac)} in
-        IpMap.add tgt nb nc, []
+        ipmap_add tgt nb nc []
       | (REACHABLE (_, mac) | STALE mac | DELAY (_, mac) | PROBE (_, _, mac)),
         Some new_mac, false, true when mac <> new_mac ->
         Log.debug (fun f -> f "NUD: %a --> STALE" Ipaddr.pp tgt);
         let nb = {nb with state = STALE mac} in
-        IpMap.add tgt nb nc, []
+        ipmap_add tgt nb nc []
       | _ ->
         nc, []
     in
-    try
-      let nb = IpMap.find tgt nc in
-      update nb
-    with
-    | Not_found ->
-      nc, []
+    match IpMap.find tgt nc with
+    | Some nb -> update nb
+    | None -> nc, []
 
   let query nc ~now ~retrans_timer ip =
-    try
-      let nb = IpMap.find ip nc in
-      match nb.state with
-      | INCOMPLETE _ ->
-        nc, None, []
-      | REACHABLE (_, dmac) | DELAY (_, dmac) | PROBE (_, _, dmac) ->
-        nc, Some dmac, []
-      | STALE dmac ->
-        let dt = Defaults.delay_first_probe_time in
-        let nc = IpMap.add ip {nb with state = DELAY (Int64.add now dt, dmac)} nc in
-        nc, Some dmac, []
-    with
-    | Not_found ->
-      let nb  = {state = INCOMPLETE (Int64.add now retrans_timer, 0); is_router = false} in
-      let nc  = IpMap.add ip nb nc in
-      let dst = Ipaddr.Prefix.network_address solicited_node_prefix ip in
-      nc, None, [SendNS (`Specified, dst, ip)]
+      match IpMap.find ip nc with
+      | Some nb ->
+        (match nb.state with
+        | INCOMPLETE _ ->
+          nc, None, []
+        | REACHABLE (_, dmac) | DELAY (_, dmac) | PROBE (_, _, dmac) ->
+          nc, Some dmac, []
+        | STALE dmac ->
+          let dt = Defaults.delay_first_probe_time in
+          let nc, acts = ipmap_add ip {nb with state = DELAY (Int64.add now dt,
+          dmac)} nc [] in
+          nc, Some dmac, acts)
+      | None ->
+        let nb  = {state = INCOMPLETE (Int64.add now retrans_timer, 0); is_router = false} in
+        let dst = Ipaddr.Prefix.network_address solicited_node_prefix ip in
+        let nc, acts  = ipmap_add ip nb nc [SendNS (`Specified, dst, ip)] in
+        nc, None, acts
 
   let reachable nc ip =
-    try
-      let nb = IpMap.find ip nc in
-      match nb.state with
-      | INCOMPLETE _ -> false
-      | _ -> true
-    with
-    | Not_found -> false
+    match IpMap.find ip nc with
+    | Some nb -> (match nb.state with | INCOMPLETE _ -> false | _ -> true)
+    | None -> false
 end
 
 module RouterList = struct
@@ -1081,7 +1079,7 @@ let rec process_actions ~now ctx actions =
       let ctx = {ctx with packet_queue} in
       ctx, outs'
     | CancelQueued ip ->
-      Log.debug (fun f -> f "IP6: Cancelling packets: dst = %a" Ipaddr.pp ip);
+      Log.debug (fun f -> f "IP6: Cancelling packets: dst = %a (cardinal: %d)" Ipaddr.pp ip @@ PacketQueue.cardinal ctx.packet_queue);
       let _, packet_queue = PacketQueue.pop ip ctx.packet_queue in
       let ctx = {ctx with packet_queue} in
       ctx, []
@@ -1115,9 +1113,9 @@ let send ~now ctx ?src dst proto size fillf =
   let siz, fill = Allocate.hdr ~hlim:ctx.cur_hop_limit ~src ~dst ~proto ~size fillf in
   send' ~now ctx dst siz fill
 
-let local ~handle_ra ~now mac =
+let local ?(cache_size = 1024) ~handle_ra ~now mac =
   let ctx =
-    { neighbor_cache = NeighborCache.empty;
+    { neighbor_cache = NeighborCache.empty cache_size;
       prefix_list = PrefixList.link_local;
       router_list = RouterList.empty;
       mac = mac;
